@@ -466,7 +466,7 @@
 
       <section class="admin-page-view" data-admin-view="numbers">
         <div class="section-heading">
-          <div><h2>Telnyx phone numbers</h2><p>Search, reserve, purchase, and assign numbers to businesses.</p></div>
+          <div><h2>Telnyx phone numbers</h2><p>Search, reserve, purchase, assign, and release phone numbers.</p></div>
           <button id="syncNumbers" type="button"><i data-lucide="refresh-cw"></i> Sync inventory</button>
         </div>
         <form id="numberSearchForm" class="number-search-form">
@@ -477,7 +477,8 @@
         </form>
         <p class="form-error" id="numberError"></p>
         <div class="number-results" id="numberResults"></div>
-        <h3>Purchased numbers</h3>
+        <h3 id="purchasedNumbersHeading" tabindex="-1">Purchased numbers</h3>
+        <p class="form-message" id="numberReleaseStatus" role="status" hidden></p>
         <div class="number-results" id="ownedNumbers"></div>
       </section>
 

@@ -42,6 +42,7 @@ import {
 } from "./booking-prefill.js";
 import { crmGroupMatchesSearch, groupCrmContactRows, standaloneCrmContact } from "./crm-grouping.js";
 import { registerMetaPlatform } from "./meta-platform.js";
+import { releaseAdminTelnyxNumber, syncTelnyxInventoryNumber } from "./telnyx-phone-number-inventory.js";
 import { CALL_FORWARDING_PROVIDERS } from "./public/call-forwarding-catalog.js";
 import { FAST_AGENT_SENSITIVE_URL_KEYS, clampRolloutPercent, fastAgentVariant } from "./public/fastagent/wizard-state.js";
 import {
@@ -2518,8 +2519,8 @@ async function publicBaseUrl() {
   return value;
 }
 
-async function telnyxRequest(apiPath, options = {}) {
-  const apiKey = await systemSecret("telnyx_api_key", "TELNYX_API_KEY");
+async function telnyxRequest(apiPath, options = {}, configuredApiKey) {
+  const apiKey = configuredApiKey ?? (await systemSecret("telnyx_api_key", "TELNYX_API_KEY"));
   if (!apiKey) throw new Error("Telnyx API key is not configured");
   const response = await fetch(`https://api.telnyx.com/v2${apiPath}`, {
     ...options,
@@ -6732,7 +6733,7 @@ async function maybeAutoBuyTrialPhoneNumber({ businessProfileId, settings, sourc
     if (!ownedNumber?.id) {
       throw new Error(`Telnyx ordered ${available.phoneNumber}, but the phone number was not visible for assignment yet`);
     }
-    await telnyxRequest(`/phone_numbers/${encodeURIComponent(ownedNumber.id)}`, {
+    const configuredNumber = await telnyxRequest(`/phone_numbers/${encodeURIComponent(ownedNumber.id)}`, {
       method: "PATCH",
       body: JSON.stringify({ connection_id: connectionId, customer_reference: profile.cacheKey }),
     });
@@ -6744,27 +6745,23 @@ async function maybeAutoBuyTrialPhoneNumber({ businessProfileId, settings, sourc
       lifecycleManaged: true,
       purchasedAt,
     };
-    const voiceNumber = await prisma.voiceNumber.upsert({
-      where: { providerNumberId: ownedNumber.id },
-      create: {
-        providerNumberId: ownedNumber.id,
-        phoneNumber: telnyxPhoneNumberValue(ownedNumber) || available.phoneNumber,
-        status: ownedNumber.status || "active",
-        connectionId,
-        numberType: "regular",
-        label: "Auto-bought trial number",
-        businessProfileId: profile.id,
-        metadata: { ...ownedNumber, autoBuyTrialPhoneNumber },
-      },
-      update: {
-        phoneNumber: telnyxPhoneNumberValue(ownedNumber) || available.phoneNumber,
-        status: ownedNumber.status || "active",
-        connectionId,
-        numberType: "regular",
-        label: "Auto-bought trial number",
-        businessProfileId: profile.id,
-        metadata: { ...ownedNumber, autoBuyTrialPhoneNumber },
-      },
+    const voiceNumber = await prisma.$transaction(async (tx) => {
+      const purchasedNumber = {
+        ...ownedNumber,
+        ...configuredNumber.data,
+        phone_number: telnyxPhoneNumberValue(configuredNumber.data) || telnyxPhoneNumberValue(ownedNumber) || available.phoneNumber,
+      };
+      await syncTelnyxInventoryNumber(tx, purchasedNumber, now);
+      return tx.voiceNumber.update({
+        where: { providerNumberId: ownedNumber.id, status: { not: "deleted" } },
+        data: {
+          connectionId,
+          numberType: "regular",
+          label: "Auto-bought trial number",
+          businessProfileId: profile.id,
+          metadata: { ...purchasedNumber, autoBuyTrialPhoneNumber },
+        },
+      });
     });
     const result = {
       enabled: true,
@@ -6858,7 +6855,7 @@ async function releaseExpiredTrialPhoneNumbers({ settings = null, now = new Date
         failed += 1;
         await prisma.voiceNumber
           .update({
-            where: { id: number.id },
+            where: { id: number.id, providerNumberId: number.providerNumberId, status: { not: "deleted" } },
             data: {
               metadata: jsonSafe({
                 ...metadata,
@@ -6883,6 +6880,7 @@ async function releaseExpiredTrialPhoneNumbers({ settings = null, now = new Date
     const updated = await prisma.voiceNumber.updateMany({
       where: {
         id: number.id,
+        providerNumberId: number.providerNumberId,
         businessProfileId: number.businessProfile.id,
         status: { not: "deleted" },
       },
@@ -7245,23 +7243,30 @@ async function allocateDemoNumber(profile, settings) {
     await prisma.demoNumberAssignment.deleteMany({ where: { businessProfileId: profile.id } });
     return null;
   }
-  const assignment = await prisma.demoNumberAssignment.upsert({
-    where: { businessProfileId: profile.id },
-    create: {
-      voiceNumberId: available.id,
-      businessProfileId: profile.id,
-      expiresAt,
-      status: "waiting",
-    },
-    update: {
-      voiceNumberId: available.id,
-      expiresAt,
-      status: "waiting",
-      callerBindings: { deleteMany: {} },
-    },
-    include: { voiceNumber: true },
-  });
-  return assignment;
+  return prisma.$transaction(async (tx) => {
+    const activeNumber = await tx.$queryRaw`
+      SELECT "id" FROM "VoiceNumber"
+      WHERE "id" = ${available.id} AND "numberType" = 'demo' AND "status" = 'active'
+      FOR SHARE
+    `;
+    if (!activeNumber.length) return null;
+    return tx.demoNumberAssignment.upsert({
+      where: { businessProfileId: profile.id },
+      create: {
+        voiceNumberId: available.id,
+        businessProfileId: profile.id,
+        expiresAt,
+        status: "waiting",
+      },
+      update: {
+        voiceNumberId: available.id,
+        expiresAt,
+        status: "waiting",
+        callerBindings: { deleteMany: {} },
+      },
+      include: { voiceNumber: true },
+    });
+  }, { timeout: 12000 });
 }
 
 async function resolveInboundBusiness(voiceNumber, callerPhone) {
@@ -15767,7 +15772,7 @@ app.post("/webhooks/telnyx", async (req, res) => {
       });
     } else if (eventType === "call.initiated" && payload.direction === "incoming") {
       const voiceNumber = await prisma.voiceNumber.findUnique({
-        where: { phoneNumber: payload.to },
+        where: { phoneNumber: payload.to, status: { not: "deleted" } },
         include: { businessProfile: true },
       });
       const isOnboarding = voiceNumber?.numberType === "onboarding";
@@ -17768,35 +17773,13 @@ app.post("/api/admin/telnyx/orders", requireAuth, requireAdmin, async (req, res)
 app.get("/api/admin/telnyx/numbers", requireAuth, requireAdmin, async (_req, res) => {
   try {
     const query = new URLSearchParams({ "page[size]": "100" });
+    const syncStartedAt = new Date();
     const data = await telnyxRequest(`/phone_numbers?${query}`);
     for (const number of data.data || []) {
-      const existing = await prisma.voiceNumber.findUnique({
-        where: { providerNumberId: number.id },
-        select: { metadata: true },
-      });
-      const lifecycle = autoBoughtTrialPhoneNumberState(existing);
-      const metadata = jsonSafe({
-        ...number,
-        ...(lifecycle ? { autoBuyTrialPhoneNumber: lifecycle } : {}),
-      });
-      await prisma.voiceNumber.upsert({
-        where: { providerNumberId: number.id },
-        create: {
-          providerNumberId: number.id,
-          phoneNumber: number.phone_number,
-          status: number.status || "unknown",
-          connectionId: number.connection_id || null,
-          metadata,
-        },
-        update: {
-          phoneNumber: number.phone_number,
-          status: number.status || "unknown",
-          connectionId: number.connection_id || null,
-          metadata,
-        },
-      });
+      await prisma.$transaction((tx) => syncTelnyxInventoryNumber(tx, number, syncStartedAt));
     }
     const numbers = await prisma.voiceNumber.findMany({
+      where: { status: { not: "deleted" } },
       include: {
         businessProfile: true,
         demoAssignments: {
@@ -17812,16 +17795,36 @@ app.get("/api/admin/telnyx/numbers", requireAuth, requireAdmin, async (_req, res
   }
 });
 
+app.delete("/api/admin/telnyx/numbers/:id", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const apiKey = (await systemSecret("telnyx_api_key", "TELNYX_API_KEY")) || "";
+    const request = (path, options) => telnyxRequest(path, options, apiKey);
+    const result = await releaseAdminTelnyxNumber(prisma, request, {
+      id: Number(req.params.id),
+      phoneNumber: req.body?.confirmPhoneNumber,
+      providerNumberId: req.body?.providerNumberId,
+      updatedAt: req.body?.updatedAt,
+      adminUserId: req.user.id,
+    });
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({
+      error: error.statusCode ? error.message : "RingPort could not finish recording the release. Try again to reconcile the number with Telnyx.",
+    });
+  }
+});
+
 app.post("/api/admin/telnyx/numbers/:id/assign", requireAuth, requireAdmin, async (req, res) => {
   try {
     const number = await prisma.voiceNumber.findUnique({ where: { id: Number(req.params.id) } });
     const business = await prisma.businessProfile.findUnique({ where: { id: Number(req.body.businessProfileId) } });
     if (!number || !business) throw new Error("Phone number or business was not found");
+    if (number.status === "deleted") return res.status(409).json({ error: "This number has been released." });
     if (number.numberType !== "regular") {
       throw new Error("Only regular numbers can be assigned to a business. Save this number as Regular first.");
     }
     const currentNumberCount = await prisma.voiceNumber.count({
-      where: { businessProfileId: business.id, id: { not: number.id }, numberType: "regular" },
+      where: { businessProfileId: business.id, id: { not: number.id }, numberType: "regular", status: { not: "deleted" } },
     });
     await requireBusinessLimit(business.id, "maxPhoneNumbers", currentNumberCount, "Phone number");
     const connectionId = await systemSecret("telnyx_connection_id", "TELNYX_CONNECTION_ID");
@@ -17843,7 +17846,7 @@ app.post("/api/admin/telnyx/numbers/:id/assign", requireAuth, requireAdmin, asyn
         })
       : undefined;
     const updated = await prisma.voiceNumber.update({
-      where: { id: number.id },
+      where: { id: number.id, providerNumberId: number.providerNumberId, status: { not: "deleted" } },
       data: { businessProfileId: business.id, connectionId, numberType: "regular", metadata },
       include: { businessProfile: true },
     });
@@ -17860,6 +17863,7 @@ app.patch("/api/admin/telnyx/numbers/:id", requireAuth, requireAdmin, async (req
       : "regular";
     const number = await prisma.voiceNumber.findUnique({ where: { id: Number(req.params.id) } });
     if (!number) throw new Error("Phone number was not found");
+    if (number.status === "deleted") return res.status(409).json({ error: "This number has been released." });
     const lifecycle = autoBoughtTrialPhoneNumberState(number);
     const metadata = lifecycle
       ? jsonSafe({
@@ -17872,7 +17876,7 @@ app.patch("/api/admin/telnyx/numbers/:id", requireAuth, requireAdmin, async (req
         })
       : undefined;
     const updated = await prisma.voiceNumber.update({
-      where: { id: number.id },
+      where: { id: number.id, providerNumberId: number.providerNumberId, status: { not: "deleted" } },
       data: {
         numberType,
         label: req.body.label === undefined ? undefined : String(req.body.label || "").trim() || null,

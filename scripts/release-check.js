@@ -10,6 +10,7 @@ const jsRoots = [
   "crm-grouping.js",
   "inbound-discovery.js",
   "meta-platform.js",
+  "telnyx-phone-number-inventory.js",
   "public",
   "scripts",
   "calendar",
@@ -58,6 +59,7 @@ run(process.execPath, ["scripts/test-crm-grouping.js"]);
 run(process.execPath, ["scripts/test-onboarding-conversation.js"]);
 run(process.execPath, ["scripts/test-inbound-discovery.js"]);
 run(process.execPath, ["scripts/test-fastagent-wizard.js"]);
+run(process.execPath, ["--test", "scripts/test-telnyx-number-inventory.js"]);
 
 if (process.env.RUN_INTEGRATION === "1" || process.env.RUN_BOOKING_TEST === "1") {
   run("npm", ["run", "test:booking"]);

@@ -155,6 +155,8 @@ const el = {
   numberAreaCode: document.querySelector("#numberAreaCode"),
   numberLocality: document.querySelector("#numberLocality"),
   numberError: document.querySelector("#numberError"),
+  numberReleaseStatus: document.querySelector("#numberReleaseStatus"),
+  purchasedNumbersHeading: document.querySelector("#purchasedNumbersHeading"),
   numberResults: document.querySelector("#numberResults"),
   ownedNumbers: document.querySelector("#ownedNumbers"),
   syncNumbers: document.querySelector("#syncNumbers"),
@@ -195,6 +197,9 @@ const el = {
 };
 
 let businesses = [];
+let purchasedNumbers = [];
+let numberLoadVersion = 0;
+const releasingNumbers = new Set();
 let subscriptionPlans = [];
 let savedBlueBubblesWebhookPassword = "";
 let modelRateLimits = [];
@@ -2135,6 +2140,69 @@ function assignmentSelect(number) {
   return select;
 }
 
+function releaseNumberButton(number, assignmentText) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "danger-button number-release-button";
+  button.textContent = "Release number";
+  button.setAttribute("aria-label", `Release number ${number.phoneNumber} from Telnyx`);
+  button.disabled = releasingNumbers.has(number.id);
+  if (button.disabled) button.textContent = "Releasing…";
+  button.addEventListener("click", async () => {
+    if (releasingNumbers.has(number.id)) return;
+    const confirmation = window.prompt(
+      `Release ${number.phoneNumber} (${assignmentText}) from Telnyx?\n\n` +
+      `Calls and texts on this number will stop, and Telnyx will stop its monthly number charge. ` +
+      `If another phone line forwards here, update that forwarding with its carrier.\n\n` +
+      `Type ${number.phoneNumber} to confirm.`,
+    );
+    if (confirmation === null) return;
+    const status = el.numberReleaseStatus;
+    status.hidden = false;
+    if (confirmation.trim() !== number.phoneNumber) {
+      status.className = "form-message error";
+      status.textContent = `Enter the exact number (${number.phoneNumber}) to release it.`;
+      return;
+    }
+    releasingNumbers.add(number.id);
+    button.disabled = true;
+    button.textContent = "Releasing…";
+    status.className = "form-message";
+    status.textContent = `Releasing ${number.phoneNumber} from Telnyx…`;
+    try {
+      const result = await api(`/api/admin/telnyx/numbers/${number.id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmPhoneNumber: number.phoneNumber,
+          providerNumberId: number.providerNumberId,
+          updatedAt: number.updatedAt,
+        }),
+      });
+      numberLoadVersion += 1;
+      purchasedNumbers = purchasedNumbers.filter((item) => item.id !== number.id || item.providerNumberId !== number.providerNumberId);
+      renderPurchasedNumbers();
+      el.purchasedNumbersHeading.focus();
+      status.className = "form-message success";
+      status.textContent = result.alreadyReleased
+        ? `${number.phoneNumber} was already released from Telnyx.`
+        : `${number.phoneNumber} was released from Telnyx.`;
+    } catch (error) {
+      status.className = "form-message error";
+      status.textContent = error.message;
+    } finally {
+      releasingNumbers.delete(number.id);
+      const currentButton = el.ownedNumbers.querySelector(`[data-release-number-id="${number.id}"]`);
+      if (currentButton) {
+        currentButton.disabled = false;
+        currentButton.textContent = "Release number";
+      }
+    }
+  });
+  button.dataset.releaseNumberId = number.id;
+  return button;
+}
+
 function renderOwnedNumberRow(number) {
   const numberType = number.numberType || "regular";
   const demoAssignmentCount = number.demoAssignments?.length || 0;
@@ -2184,6 +2252,7 @@ function renderOwnedNumberRow(number) {
   assign.type = "button";
   const assignment = document.createElement("div");
   assignment.className = "number-assignment";
+  const release = number.provider === "telnyx" && number.providerNumberId ? releaseNumberButton(number, assignmentText) : null;
   const syncAssignmentControls = () => {
     const isRegular = type.value === "regular";
     label.placeholder = type.value === "onboarding" ? "Campaign label" : "Number label";
@@ -2197,6 +2266,7 @@ function renderOwnedNumberRow(number) {
     } else {
       assignment.append(assign);
     }
+    if (release) assignment.append(release);
   };
   type.addEventListener("change", syncAssignmentControls);
   assign.addEventListener("click", async () => {
@@ -2218,10 +2288,17 @@ function renderOwnedNumberRow(number) {
 }
 
 async function loadNumbers() {
+  const version = ++numberLoadVersion;
   const [businessData, numberData] = await Promise.all([api("/api/admin/businesses"), api("/api/admin/telnyx/numbers")]);
+  if (version !== numberLoadVersion) return;
   businesses = businessData.businesses;
+  purchasedNumbers = numberData.numbers.filter((number) => number.status !== "deleted");
+  renderPurchasedNumbers();
+}
+
+function renderPurchasedNumbers() {
   el.ownedNumbers.innerHTML = "";
-  if (!numberData.numbers.length) {
+  if (!purchasedNumbers.length) {
     el.ownedNumbers.textContent = "No purchased numbers found.";
     return;
   }
@@ -2248,7 +2325,7 @@ async function loadNumbers() {
   ];
 
   for (const group of numberGroups) {
-    const numbers = numberData.numbers.filter((number) => (number.numberType || "regular") === group.type);
+    const numbers = purchasedNumbers.filter((number) => (number.numberType || "regular") === group.type);
     const section = document.createElement("section");
     section.className = "number-group";
     const header = document.createElement("div");

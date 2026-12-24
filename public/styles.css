@@ -2406,6 +2406,15 @@ body {
   min-width: 160px;
 }
 
+.number-assignment {
+  flex-wrap: wrap;
+}
+
+.number-release-button {
+  padding-inline: 10px;
+  white-space: nowrap;
+}
+
 .onboarding-history-heading {
   margin-top: 34px;
 }
